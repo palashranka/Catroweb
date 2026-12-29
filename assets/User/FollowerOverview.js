@@ -5,6 +5,9 @@ import { withDisabledButton } from '../Components/PendingButton'
 import { buildPictureHTML } from '../Layout/ImageVariants'
 import { SnackbarDuration, showSnackbar } from '../Layout/Snackbar'
 
+// The most users the follower lists API returns per request
+const MAX_LIMIT = 50
+
 document.addEventListener('DOMContentLoaded', () => {
   const container = document.querySelector('.js-follower-overview')
   if (!container) return
@@ -126,33 +129,66 @@ document.addEventListener('DOMContentLoaded', () => {
     cards.after(actions)
 
     let request
+    let pendingMore = null
     let nextCursor = null
+    let loadedMore = false
     const displayedIds = new Set()
+
+    async function fetchPage(params, signal) {
+      const query = params.size ? `?${params}` : ''
+      const response = await fetch(`${baseUrl}/api/users/${userId}/${endpoint}${query}`, {
+        credentials: 'same-origin',
+        signal,
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return response.json()
+    }
+
+    // Loading a list again (after following or unfollowing someone) once Load More was used loads as
+    // many users as it shows, so the pages loaded with Load More stay. Someone who joined the list
+    // before the last shown user moves that user to the next Load More, someone who left lets the next
+    // user move up; Load More continues from where the list now ends.
+    async function loadShown(signal) {
+      const users = []
+      let page
+      do {
+        const params = new URLSearchParams({
+          limit: Math.min(displayedIds.size - users.length, MAX_LIMIT),
+        })
+        if (page) params.set('cursor', page.next_cursor)
+        page = await fetchPage(params, signal)
+        users.push(...page.data)
+      } while (page.has_more && users.length < displayedIds.size)
+      return { page, users }
+    }
 
     async function load(append = false) {
       if (append && (request || !nextCursor)) return
+      if (!append && pendingMore) await pendingMore
 
       request?.abort()
       const current = new AbortController()
       request = current
       loadMore.disabled = true
-      const params = append ? `?${new URLSearchParams({ cursor: nextCursor })}` : ''
 
       try {
-        const response = await fetch(`${baseUrl}/api/users/${userId}/${endpoint}${params}`, {
-          credentials: 'same-origin',
-          signal: current.signal,
-        })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const page = await response.json()
+        let loaded
+        if (!append && loadedMore && displayedIds.size) {
+          loaded = await loadShown(current.signal)
+        } else {
+          const params = new URLSearchParams(append ? { cursor: nextCursor } : {})
+          const page = await fetchPage(params, current.signal)
+          loaded = { page, users: page.data }
+        }
         if (current.signal.aborted) return
+        const { page, users } = loaded
 
         if (!append) {
           cards.replaceChildren()
           displayedIds.clear()
-          empty.classList.toggle('d-none', page.data.length > 0)
+          empty.classList.toggle('d-none', users.length > 0)
         }
-        for (const user of page.data) {
+        for (const user of users) {
           if (displayedIds.has(user.id)) continue
           cards.insertAdjacentHTML('beforeend', renderFollowerCard(user, false, `${prefix}-item`))
           displayedIds.add(user.id)
@@ -161,6 +197,7 @@ document.addEventListener('DOMContentLoaded', () => {
         updateTabCounts(page.total_followers, page.total_following)
         nextCursor = page.has_more ? page.next_cursor : null
         loadMore.hidden = !nextCursor
+        if (append) loadedMore = true
       } catch (error) {
         if (current.signal.aborted) return
         console.error('Failed to load follower data:', error)
@@ -174,7 +211,13 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    loadMore.addEventListener('click', () => load(true))
+    loadMore.addEventListener('click', () => {
+      const more = load(true)
+      pendingMore = more
+      more.finally(() => {
+        if (pendingMore === more) pendingMore = null
+      })
+    })
     return load
   }
 
