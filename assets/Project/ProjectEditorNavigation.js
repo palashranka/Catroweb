@@ -18,6 +18,7 @@ export function ProjectEditorNavigation(projectDescriptionCredits, programId, pr
   const navBaseUrl = document.getElementById('js-api-routing')?.dataset?.baseUrl || ''
   this.customTranslationApi = new CustomTranslationApi('', navBaseUrl)
   let translationsRequest = 0
+  let pendingDeletes = new Set()
 
   this.translationsText = projectDescriptionCredits.dataset.transTranslations
   this.defaultText = projectDescriptionCredits.dataset.transDefault
@@ -75,8 +76,9 @@ export function ProjectEditorNavigation(projectDescriptionCredits, programId, pr
 
   // A row that is gone after a redraw (deleted language) falls back to the Default row
   const focusRow = (id) => {
-    const row = document.getElementById(id) || document.getElementById('edit-default-button')
-    row.focus()
+    const row = document.getElementById(id)
+    if (row && !row.disabled) row.focus()
+    else document.getElementById('edit-default-button').focus()
   }
 
   this.show = () => {
@@ -110,6 +112,7 @@ export function ProjectEditorNavigation(projectDescriptionCredits, programId, pr
   }
 
   this.openEditor = (language, showLanguageSelect, showDeleteButton, headerText) => {
+    if (pendingDeletes.has(language)) return
     window.removeEventListener('popstate', this.popStateHandler)
     // The rows take focus, so they must not stay reachable behind the editor
     this.editTextNavigation.inert = true
@@ -163,6 +166,17 @@ export function ProjectEditorNavigation(projectDescriptionCredits, programId, pr
     this.onTranslationsLoaded = onTranslationsLoaded
   }
 
+  const updateDeleteLocks = () => {
+    for (const button of this.navigationLanguageList.querySelectorAll('button')) {
+      button.disabled = pendingDeletes.has(button.dataset.value)
+    }
+  }
+
+  this.setPendingDeletes = (languages) => {
+    pendingDeletes = languages
+    updateDeleteLocks()
+  }
+
   this.getTranslations = () => {
     const request = ++translationsRequest
     return this.customTranslationApi
@@ -198,6 +212,7 @@ export function ProjectEditorNavigation(projectDescriptionCredits, programId, pr
     })
 
     this.navigationLanguageList.innerHTML = html
+    if (pendingDeletes.size) updateDeleteLocks()
     if (focusedId !== null) focusRow(focusedId)
   }
 }

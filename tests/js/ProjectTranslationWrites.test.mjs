@@ -55,6 +55,7 @@ for (const method of ['PUT', 'DELETE']) {
     const fields = ['name', 'description'].map((key) => {
       const field = new ProjectEditorTextFieldModel(1, key, true, 'Original')
       field.setOnError(() => {})
+      field.setOnEnabled(() => {})
       field.setText('Draft')
       return field
     })
@@ -99,6 +100,7 @@ test('a partial write is not mistaken for saved text in another language or afte
   const fields = ['name', 'description'].map((key) => {
     const field = new ProjectEditorTextFieldModel(1, key, true, 'Original')
     field.setOnError(() => {})
+    field.setOnEnabled(() => {})
     field.setText('Draft')
     return field
   })
@@ -429,15 +431,15 @@ test('a late default save waits for another pending write before reloading the c
   assert.equal(editor.onReload.mock.callCount(), 1)
 })
 
-// Typing while Save is running: the earlier response must not discard the newer draft.
-function typeWhileSaving(t, language) {
+// Hold each request until the test chooses which response to deliver.
+function editWithPendingWrites(t, language) {
   const { editor, field, close } = makeEditor(t)
   const saveButton = t.mock.fn()
   editor.setOnButtonEnabled(saveButton)
   if (language === 'default') editor.show('default')
   const sent = []
   const responses = []
-  t.mock.method(globalThis, 'fetch', (url, options) => {
+  t.mock.method(globalThis, 'fetch', (url, options = { method: 'GET' }) => {
     sent.push({ url, method: options.method, body: options.body })
     const response = Promise.withResolvers()
     responses.push(response)
@@ -453,8 +455,203 @@ function typeWhileSaving(t, language) {
   return { editor, field, close, sent, type, respond, saveButtonEnabled }
 }
 
+test('a confirmed delete locks the draft and blocks other writes until it finishes', async (t) => {
+  const { editor, field, close, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+    t,
+    'fr',
+  )
+  const dialog = t.mock.fn()
+  editor.setOnDialog(dialog)
+  type('Draft')
+  editor.deleteTranslation()
+  assert.equal(dialog.mock.calls[0].arguments[0], DIALOG.CONFIRM_DELETE)
+  assert.equal(field.enabled, true)
+  const write = editor.deleteTranslationResult({ isDenied: true })
+  assert.equal(field.enabled, false)
+  assert.equal(saveButtonEnabled(), false)
+  editor.save()
+  editor.deleteTranslation()
+  editor.deleteTranslationResult({ isDenied: true })
+  editor.prefillWithMachineTranslation()
+  assert.equal(dialog.mock.callCount(), 1)
+  assert.deepEqual(
+    sent.map((request) => request.method),
+    ['DELETE'],
+  )
+  respond(0)
+  await write
+  assert.equal(close.mock.callCount(), 1)
+})
+
+test('a failed delete restores editing and lets the owner save the draft', async (t) => {
+  const { editor, field, close, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+    t,
+    'fr',
+  )
+  type('Draft')
+  const write = editor.deleteTranslationResult({ isDenied: true })
+  respond(0, new Response(null, { status: 422 }))
+  await write
+  assert.equal(close.mock.callCount(), 0)
+  assert.equal(field.error, 'Please retry')
+  assert.equal(field.enabled, true)
+  assert.equal(field.text, 'Draft')
+  assert.equal(saveButtonEnabled(), true)
+  const save = editor.save()
+  assert.equal(sent[1].method, 'PUT')
+  assert.deepEqual(JSON.parse(sent[1].body), { text: 'Draft' })
+  respond(1)
+  await save
+  assert.equal(close.mock.callCount(), 1)
+})
+
+test('a pending save blocks Delete until the response arrives', async (t) => {
+  const { editor, sent, type, respond } = editWithPendingWrites(t, 'fr')
+  const dialog = t.mock.fn()
+  editor.setOnDialog(dialog)
+  type('Draft')
+  const save = editor.save()
+  type('Newer draft')
+  editor.deleteTranslation()
+  editor.deleteTranslationResult({ isDenied: true })
+  assert.equal(dialog.mock.callCount(), 0)
+  assert.equal(sent.length, 1)
+  respond(0)
+  await save
+  editor.deleteTranslation()
+  assert.equal(dialog.mock.calls[0].arguments[0], DIALOG.CONFIRM_DELETE)
+})
+
+for (const status of [204, 422]) {
+  test(`reopening a translation blocks Delete until the earlier save returns ${status}`, async (t) => {
+    const { editor, field, type, sent, respond, saveButtonEnabled } = editWithPendingWrites(t, 'fr')
+    const dialog = t.mock.fn()
+    editor.setOnDialog(dialog)
+    type('First draft')
+    const save = editor.save()
+    editor.popStateHandler()
+    await editor.closeEditorResult({ isDenied: true })
+    editor.show('fr')
+    editor.deleteTranslation()
+    editor.deleteTranslationResult({ isDenied: true })
+    assert.equal(dialog.mock.callCount(), 1)
+    assert.equal(sent.length, 1)
+    type('New draft')
+    assert.equal(saveButtonEnabled(), false)
+
+    respond(0, new Response(null, { status }))
+    await save
+    assert.equal(field.text, 'New draft')
+    assert.equal(field.error, '')
+    assert.equal(saveButtonEnabled(), true)
+    editor.deleteTranslation()
+    assert.equal(dialog.mock.calls.at(-1).arguments[0], DIALOG.CONFIRM_DELETE)
+    const deletion = editor.deleteTranslationResult({ isDenied: true })
+    assert.equal(sent[1].method, 'DELETE')
+    respond(1)
+    await deletion
+  })
+}
+
+test('Back during a delete skips the save prompt and a late failure leaves the next editor alone', async (t) => {
+  const { editor, field, close, type, respond } = editWithPendingWrites(t, 'fr')
+  const dialog = t.mock.fn()
+  editor.setOnDialog(dialog)
+  type('Draft')
+  const write = editor.deleteTranslationResult({ isDenied: true })
+  editor.popStateHandler()
+  assert.equal(dialog.mock.callCount(), 0)
+  assert.equal(close.mock.callCount(), 1)
+  editor.show('de')
+  assert.equal(field.enabled, true)
+  respond(0, new Response(null, { status: 422 }))
+  await write
+  assert.equal(field.text, 'Saved de')
+  assert.equal(field.error, '')
+})
+
+for (const status of [204, 422]) {
+  test(`Back keeps the same language locked until Delete returns ${status}`, async (t) => {
+    const { editor, field, sent, respond } = editWithPendingWrites(t, 'fr')
+    const write = editor.deleteTranslationResult({ isDenied: true })
+    editor.popStateHandler()
+    editor.show('fr')
+    assert.equal(field.enabled, false)
+    assert.equal(field.customTranslationApi.getCustomTranslation.mock.callCount(), 1)
+    editor.save()
+    assert.equal(sent.length, 1)
+    respond(0, new Response(null, { status }))
+    await write
+    editor.show('fr')
+    assert.equal(field.enabled, true)
+    assert.equal(field.customTranslationApi.getCustomTranslation.mock.callCount(), 2)
+  })
+}
+
+test('deletes in different languages release their locks independently', async (t) => {
+  const { editor, field, respond } = editWithPendingWrites(t, 'fr')
+  const french = editor.deleteTranslationResult({ isDenied: true })
+  editor.popStateHandler()
+  editor.show('de')
+  assert.equal(field.enabled, true)
+  const german = editor.deleteTranslationResult({ isDenied: true })
+  respond(0)
+  await french
+  assert.equal(field.enabled, false)
+  editor.popStateHandler()
+  editor.show('fr')
+  assert.equal(field.enabled, true)
+  editor.show('de')
+  assert.equal(field.text, 'Saved fr')
+  respond(1, new Response(null, { status: 422 }))
+  await german
+  assert.equal(field.error, '')
+  editor.show('de')
+  assert.equal(field.text, 'Saved de')
+})
+
+test('an earlier machine translation cannot replace the draft after a failed delete', async (t) => {
+  const { editor, field, type, respond } = editWithPendingWrites(t, 'fr')
+  type('Draft')
+  const prefill = editor.prefillWithMachineTranslation()
+  const write = editor.deleteTranslationResult({ isDenied: true })
+  respond(1, new Response(null, { status: 422 }))
+  await write
+  respond(0, Response.json({ translated_title: 'Titre traduit' }))
+  await prefill
+  assert.equal(field.text, 'Draft')
+  assert.equal(field.error, 'Please retry')
+})
+
+test('a late read cannot unlock a field during deletion', async (t) => {
+  const { editor, field, type, respond, saveButtonEnabled } = editWithPendingWrites(t, 'fr')
+  type('Discarded draft')
+  await editor.closeEditorResult({ isDenied: true })
+  const reads = []
+  field.customTranslationApi.getCustomTranslation.mock.mockImplementation(
+    (_id, _language, success) => reads.push(success),
+  )
+  editor.show('fr')
+  const write = editor.deleteTranslationResult({ isDenied: true })
+  reads[0]('Old text')
+  assert.equal(field.enabled, false)
+  respond(0, new Response(null, { status: 422 }))
+  await write
+  assert.equal(saveButtonEnabled(), false)
+  reads[1]('Still saved')
+  assert.equal(field.text, 'Still saved')
+  assert.equal(field.enabled, true)
+  assert.equal(field.error, 'Please retry')
+  assert.equal(saveButtonEnabled(), false)
+  type('Actual edit')
+  assert.equal(saveButtonEnabled(), true)
+})
+
 test('typing during a default save keeps the newer draft instead of reloading', async (t) => {
-  const { editor, field, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, 'default')
+  const { editor, field, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+    t,
+    'default',
+  )
   type('First draft')
   const first = editor.save()
   type('Newer draft')
@@ -476,7 +673,7 @@ test('typing during a default save keeps the newer draft instead of reloading', 
 })
 
 test('discarding the newer draft after an earlier default save reloads the saved text', async (t) => {
-  const { editor, type, respond } = typeWhileSaving(t, 'default')
+  const { editor, type, respond } = editWithPendingWrites(t, 'default')
   type('First draft')
   const first = editor.save()
   type('Newer draft')
@@ -489,7 +686,7 @@ test('discarding the newer draft after an earlier default save reloads the saved
 })
 
 test('a default save still reloads when nothing changed during the request', async (t) => {
-  const { editor, type, respond } = typeWhileSaving(t, 'default')
+  const { editor, type, respond } = editWithPendingWrites(t, 'default')
   type('First draft')
   const first = editor.save()
   respond(0)
@@ -499,7 +696,7 @@ test('a default save still reloads when nothing changed during the request', asy
 })
 
 test('editing another field during a default save keeps that edit', async (t) => {
-  const { editor, field, sent, type, respond } = typeWhileSaving(t, 'default')
+  const { editor, field, sent, type, respond } = editWithPendingWrites(t, 'default')
   const credits = new ProjectEditorTextFieldModel(1, 'credits', true, 'Original credits')
   credits.setOnError(() => {})
   credits.setOnEnabled(() => {})
@@ -522,7 +719,10 @@ test('editing another field during a default save keeps that edit', async (t) =>
 })
 
 test('typing during a translation save keeps the editor open with the newer draft', async (t) => {
-  const { editor, field, close, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, 'fr')
+  const { editor, field, close, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+    t,
+    'fr',
+  )
   type('First draft')
   const first = editor.save()
   type('Newer draft')
@@ -544,7 +744,7 @@ test('typing during a translation save keeps the editor open with the newer draf
 
 for (const language of ['default', 'fr']) {
   test(`a second ${language} save waits until the running one is done`, async (t) => {
-    const { editor, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, language)
+    const { editor, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(t, language)
     type('First draft')
     const first = editor.save()
     assert.equal(saveButtonEnabled(), false)
@@ -560,7 +760,10 @@ for (const language of ['default', 'fr']) {
 
 for (const language of ['default', 'fr']) {
   test(`Save in the Back dialog sends the newer ${language} draft after the pending save`, async (t) => {
-    const { editor, close, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, language)
+    const { editor, close, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+      t,
+      language,
+    )
     const dialog = t.mock.fn()
     editor.setOnDialog(dialog)
     type('First draft')
@@ -590,7 +793,7 @@ for (const language of ['default', 'fr']) {
 }
 
 test('a Back dialog save cannot submit a draft in another language', async (t) => {
-  const { editor, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, 'fr')
+  const { editor, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(t, 'fr')
   type('Bonjour')
   const first = editor.save()
   type('Salut')
@@ -604,7 +807,7 @@ test('a Back dialog save cannot submit a draft in another language', async (t) =
 })
 
 test('a successful default save clears a previous validation error even with a newer draft', async (t) => {
-  const { editor, field, type, respond } = typeWhileSaving(t, 'default')
+  const { editor, field, type, respond } = editWithPendingWrites(t, 'default')
   type('')
   const invalid = editor.save()
   respond(0, Response.json({ name: 'Name required' }, { status: 422 }))
@@ -622,7 +825,7 @@ test('a successful default save clears a previous validation error even with a n
 })
 
 test('a failed save enables Save again for a retry', async (t) => {
-  const { editor, type, saveButtonEnabled } = typeWhileSaving(t, 'default')
+  const { editor, type, saveButtonEnabled } = editWithPendingWrites(t, 'default')
   globalThis.fetch.mock.mockImplementation(async () => new Response(null, { status: 500 }))
   type('First draft')
   await editor.save()
@@ -632,7 +835,10 @@ test('a failed save enables Save again for a retry', async (t) => {
 })
 
 test('switching languages during a translation save enables Save for the new language', async (t) => {
-  const { editor, field, close, sent, type, respond, saveButtonEnabled } = typeWhileSaving(t, 'fr')
+  const { editor, field, close, sent, type, respond, saveButtonEnabled } = editWithPendingWrites(
+    t,
+    'fr',
+  )
   type('Bonjour')
   const french = editor.save()
   assert.equal(saveButtonEnabled(), false)

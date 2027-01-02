@@ -65,6 +65,7 @@ function makeNavigation(t) {
       return markup
     },
     contains: (element) => Object.values(rows).includes(element),
+    querySelectorAll: () => Object.values(rows),
   }
   const elements = {
     'add-translation-button': {
@@ -199,6 +200,23 @@ test('returning from the text editor focuses the row that was clicked', (t) => {
   closeEditor()
 
   assert.equal(doc.activeElement.id, 'edit-de-button')
+})
+
+test('a pending delete disables only its row across redraws and Back focuses Default', (t) => {
+  const { navigation, doc, clickRow, closeEditor, navigationElement } = makeNavigation(t)
+  navigation.showTranslations(['fr', 'de'])
+  clickRow('edit-fr-button')
+  navigation.setPendingDeletes(new Set(['fr']))
+  closeEditor()
+  assert.equal(doc.activeElement.id, 'edit-default-button')
+  navigation.showTranslations(['fr', 'de'])
+  assert.equal(doc.getElementById('edit-fr-button').disabled, true)
+  assert.equal(doc.getElementById('edit-de-button').disabled, false)
+  clickRow('edit-fr-button')
+  assert.equal(navigationElement.inert, false)
+  navigation.setPendingDeletes(new Set())
+  clickRow('edit-fr-button')
+  assert.equal(navigationElement.inert, true)
 })
 
 test('returning from the text editor after + focuses +', (t) => {

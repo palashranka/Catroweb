@@ -26,7 +26,8 @@ export function ProjectEditor(projectDescriptionCredits, programId, model) {
 
   this.saveButton.addEventListener('click', model.save)
 
-  document.getElementById('edit-delete-button').addEventListener('click', model.deleteTranslation)
+  this.deleteButton = document.getElementById('edit-delete-button')
+  this.deleteButton.addEventListener('click', model.deleteTranslation)
 
   this.machineTranslationButton = document.getElementById('edit-machine-translation-button')
   this.machineTranslationButton.addEventListener('click', model.prefillWithMachineTranslation)
@@ -67,12 +68,7 @@ export function ProjectEditor(projectDescriptionCredits, programId, model) {
     // Only translations can be pre-filled; the default text is the source.
     this.machineTranslationButton.classList.toggle('d-none', language === 'default')
 
-    const deleteButtonElement = document.getElementById('edit-delete-button')
-    if (this.showDeleteButton) {
-      deleteButtonElement.classList.remove('d-none')
-    } else {
-      deleteButtonElement.classList.add('d-none')
-    }
+    this.deleteButton.classList.toggle('d-none', !this.showDeleteButton)
 
     window.history.pushState(
       { type: 'ProjectEditor', id: programId, full: true },
@@ -99,6 +95,7 @@ export function ProjectEditor(projectDescriptionCredits, programId, model) {
   }
 
   model.setOnLanguageList((languages) => {
+    const selected = this.languageSelect.value
     this.languageSelect.innerHTML = ''
 
     for (const language in languages) {
@@ -107,6 +104,7 @@ export function ProjectEditor(projectDescriptionCredits, programId, model) {
       option.innerHTML = `<span slot="headline">${languages[language]}</span>`
       this.languageSelect.appendChild(option)
     }
+    if (Object.hasOwn(languages, selected)) this.languageSelect.value = selected
   })
 
   model.setOnDialog((dialog) => {
@@ -120,12 +118,10 @@ export function ProjectEditor(projectDescriptionCredits, programId, model) {
     }
   })
 
-  model.setOnButtonEnabled((enabled) => {
-    if (enabled) {
-      this.saveButton.removeAttribute('disabled')
-    } else {
-      this.saveButton.setAttribute('disabled', 'disabled')
-    }
+  model.setOnButtonEnabled((enabled, { saving, deleting }) => {
+    this.saveButton.disabled = !enabled
+    this.deleteButton.disabled = saving || deleting
+    this.machineTranslationButton.disabled = deleting
   })
 
   model.setOnLanguageSelected((languageIndex) => {

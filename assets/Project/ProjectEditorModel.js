@@ -54,6 +54,10 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
     this.onTranslationsChanged = onTranslationsChanged
   }
 
+  this.setOnPendingDeletesChanged = (callback) => {
+    this.onPendingDeletesChanged = callback
+  }
+
   this.setOnMachineTranslationFailed = (onMachineTranslationFailed) => {
     this.onMachineTranslationFailed = onMachineTranslationFailed
   }
@@ -65,10 +69,20 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   let editorOpen = false
   let reloadAfterClose = false
   let pendingWrites = 0
-  let pendingSave = null
+  // Back closes the editor, but a write can still reach the server after reopening.
+  const pendingSaves = new Map()
+  const pendingDeletes = new Set()
+  const isSaving = () => pendingSaves.has(this.selectedLanguage)
+  const isDeleting = () => pendingDeletes.has(this.selectedLanguage)
+  const refreshDeleteLocks = () => {
+    this.onPendingDeletesChanged?.(pendingDeletes)
+    refreshOfferedLanguages()
+  }
 
-  const updateSaveButton = () => {
-    this.onButtonEnabled?.(!pendingSave && !this.areChangesSaved())
+  const updateButtons = () => {
+    const saving = isSaving()
+    const deleting = isDeleting()
+    this.onButtonEnabled?.(!saving && !deleting && !this.areChangesSaved(), { saving, deleting })
   }
 
   const reloadClosedEditor = () => {
@@ -88,7 +102,6 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
 
   const invalidateSession = () => {
     editorSession++
-    pendingSave = null
     this.prefillRequest++
   }
 
@@ -102,7 +115,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   // Starting point for a custom translation: the owner edits it and saves as usual.
   this.prefillWithMachineTranslation = () => {
     const language = this.selectedLanguage
-    if (language === '' || language === 'default') return
+    if (isDeleting() || language === '' || language === 'default') return
 
     const params = new URLSearchParams({ target_language: language })
     const url = `${this.baseUrl}/api/projects/${this.programId}/translation?${params}`
@@ -135,7 +148,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
           const text = translations[textField.programSection]
           if (textField.enabled && text) textField.fillText(text)
         }
-        updateSaveButton()
+        updateButtons()
       })
       .catch(() => {
         if (isCurrent()) this.onMachineTranslationFailed?.()
@@ -143,24 +156,26 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   }
 
   this.setLanguage = (language) => {
+    if (pendingDeletes.has(language)) return
     if (language !== this.selectedLanguage) {
       invalidateSession()
+      this.selectedLanguage = language
       // Nothing is saved in a newly picked language, even if a partial save reached the previous one.
       for (const textField of this.textFieldModels) {
         if (textField.enabled) textField.lastSavedText = ''
       }
       // A save still running in the previous language must not keep Save disabled in this one.
-      updateSaveButton()
+      updateButtons()
     }
-    this.selectedLanguage = language
   }
 
   this.onInput = () => {
     this.prefillRequest++
-    updateSaveButton()
+    updateButtons()
   }
 
   this.show = (language) => {
+    if (pendingDeletes.has(language)) return
     invalidateSession()
     editorOpen = true
     if (language === null) {
@@ -173,7 +188,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   }
 
   this.popStateHandler = () => {
-    if (this.areChangesSaved()) {
+    if (isDeleting() || this.areChangesSaved()) {
       close()
     } else {
       this.onDialog(DIALOG.CLOSE_EDITOR)
@@ -183,6 +198,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   this.closeEditorResult = async (result) => {
     if (result.isConfirmed) {
       // Unlike the disabled Save button, the Back dialog can confirm a newer draft mid-save.
+      const pendingSave = pendingSaves.get(this.selectedLanguage)
       if (pendingSave) {
         const session = editorSession
         await pendingSave
@@ -233,11 +249,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
         field.clearError()
       }
     }
-    if (failed || (keepNewerDraft && !this.areChangesSaved())) {
-      updateSaveButton()
-    } else {
-      close()
-    }
+    if (!failed && (!keepNewerDraft || this.areChangesSaved())) close()
   }
 
   const writeErrorMessage = async (response) => {
@@ -255,28 +267,53 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   }
 
   this.deleteTranslationResult = (result) => {
-    if (result.isDenied) {
-      return trackWrite(
-        writeTranslation((field, isCurrent) => field.delete(this.selectedLanguage, isCurrent)),
-      )
-    }
+    if (!result.isDenied || isSaving() || isDeleting()) return
+
+    const session = editorSession
+    const language = this.selectedLanguage
+    pendingDeletes.add(language)
+    refreshDeleteLocks()
+    this.prefillRequest++
+    const editable = this.textFieldModels.filter((field) => field.enabled)
+    const loading = this.textFieldModels.filter((field) => field.loading)
+    for (const field of editable) field.setEnabled(false)
+    // A late read would enable the field again while the delete is still running.
+    for (const field of loading) field.cancelRead()
+    updateButtons()
+
+    const write = writeTranslation((field, isCurrent) => field.delete(language, isCurrent)).finally(
+      () => {
+        pendingDeletes.delete(language)
+        refreshDeleteLocks()
+        // Success closes the editor. Only a failed delete in this session needs to unlock it.
+        if (session !== editorSession) return
+        for (const field of editable) field.setEnabled(true)
+        for (const field of loading) {
+          const error = field.error
+          field.fetchText(this.selectedLanguage)
+          field.setError(error)
+        }
+        updateButtons()
+      },
+    )
+    return trackWrite(write)
   }
 
   const trackSave = (write) => {
-    const session = editorSession
-    pendingSave = trackWrite(
+    const language = this.selectedLanguage
+    const pendingSave = trackWrite(
       write.finally(() => {
-        if (session !== editorSession) return
-        pendingSave = null
-        updateSaveButton()
+        pendingSaves.delete(language)
+        if (editorOpen && language === this.selectedLanguage) updateButtons()
       }),
     )
-    updateSaveButton()
+    pendingSaves.set(language, pendingSave)
+    updateButtons()
     return pendingSave
   }
 
   this.save = () => {
-    if (pendingSave) return
+    if (isSaving() || isDeleting()) return
     if (this.selectedLanguage === '' || this.selectedLanguage === 'default') {
       // Update default project name, credits & description
       const requestData = this.textFieldModels
@@ -363,6 +400,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   }
 
   this.deleteTranslation = () => {
+    if (isSaving() || isDeleting()) return
     if (this.selectedLanguage !== '' && this.selectedLanguage !== 'default') {
       this.onDialog(DIALOG.CONFIRM_DELETE)
     }
@@ -401,6 +439,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
     this.languages = Object.fromEntries(
       Object.entries(allLanguages).filter(
         ([language]) =>
+          !pendingDeletes.has(language) &&
           !this.definedLanguages.includes(language) &&
           (language.length === 2 || specialLanguages.includes(language)),
       ),
@@ -410,6 +449,10 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
   // Translations are added and deleted without a page load, so the offered languages have to follow.
   this.setDefinedLanguages = (definedLanguages) => {
     this.definedLanguages = definedLanguages
+    refreshOfferedLanguages()
+  }
+
+  const refreshOfferedLanguages = () => {
     // Still loading: getLanguages() filters once it is done.
     if (allLanguages === null) return
 
@@ -428,7 +471,7 @@ export function ProjectEditorModel(programId, textFieldModels, preloadedLanguage
       textField.fetchText(this.selectedLanguage)
     }
 
-    this.onButtonEnabled(false)
+    updateButtons()
   }
   // end region
 }

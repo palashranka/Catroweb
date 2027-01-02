@@ -90,6 +90,9 @@ export function ProjectEditorTextFieldModel(
       this.lastSavedText = this.initialText
     } else {
       this.setEnabled(false)
+      // Keep the empty loading field and its saved value in sync after discarding a draft.
+      this.setText('')
+      this.lastSavedText = ''
       this.onTextChanged('')
       this.setLoading(true)
 
@@ -118,6 +121,11 @@ export function ProjectEditorTextFieldModel(
         getCustomTranslationError,
       )
     }
+  }
+
+  this.cancelRead = () => {
+    readRequest++
+    this.setLoading(false)
   }
 
   this.areChangesSaved = () => {

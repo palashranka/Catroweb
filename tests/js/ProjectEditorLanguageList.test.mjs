@@ -57,6 +57,21 @@ test('a deleted translation is offered again and an added one no longer', async 
   assert.deepEqual(offered(onLanguageList), ['de', 'pt-BR'])
 })
 
+test('Add Translation cannot offer a language until all its deletes finish', async (t) => {
+  const { model, onLanguageList } = await makeModel(t)
+  const request = Promise.withResolvers()
+  model.textFieldModels.push({ delete: () => request.promise })
+  model.setOnClose(() => {})
+  model.selectedLanguage = 'de'
+  const write = model.deleteTranslationResult({ isDenied: true })
+  model.popStateHandler()
+  model.setDefinedLanguages([])
+  assert.deepEqual(offered(onLanguageList), ['fr', 'pt-BR'])
+  request.resolve(new Response(null, { status: 204 }))
+  await write
+  assert.deepEqual(offered(onLanguageList), ['de', 'fr', 'pt-BR'])
+})
+
 test('the list is not rebuilt, which resets the selection, when nothing changed', async (t) => {
   const { model, onLanguageList } = await makeModel(t)
   model.setDefinedLanguages(['de'])
